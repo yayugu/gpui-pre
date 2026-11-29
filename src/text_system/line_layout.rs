@@ -708,6 +708,8 @@ impl LineLayoutCache {
                 .platform_text_system
                 .layout_line(&text, font_size, runs);
 
+            self.apply_primary_font_metrics(&mut layout, font_size, runs);
+
             if let Some(force_width) = force_width {
                 apply_force_width_to_layout(&mut layout, force_width);
             }
@@ -723,6 +725,42 @@ impl LineLayoutCache {
             current_frame.lines.insert(key.clone(), layout.clone());
             current_frame.used_lines.push(key);
             layout
+        }
+    }
+
+    /// Anchor a line's typographic `ascent` / `descent` to the requested primary `FontRun`s rather
+    /// than the union bounding box of fallback glyphs resolved during shaping.
+    ///
+    /// `LineLayout::{ascent, descent}` are only used to compute the line's baseline, underline,
+    /// and strikethrough Y offsets inside `line_height`. Allowing fallback fonts (e.g. CJK fonts
+    /// with tall `hhea` metrics) to expand `ascent`/`descent` shifts the entire line's baseline
+    /// vertically whenever a fallback character appears or disappears.
+    fn apply_primary_font_metrics(
+        &self,
+        layout: &mut LineLayout,
+        font_size: Pixels,
+        runs: &[FontRun],
+    ) {
+        if runs.is_empty() {
+            return;
+        }
+        let mut primary_ascent = Pixels::ZERO;
+        let mut primary_descent = Pixels::ZERO;
+        let mut prev_font_id = None;
+        for run in runs {
+            if prev_font_id == Some(run.font_id) {
+                continue;
+            }
+            prev_font_id = Some(run.font_id);
+            let metrics = self.platform_text_system.font_metrics(run.font_id);
+            if metrics.units_per_em > 0 {
+                primary_ascent = primary_ascent.max(metrics.ascent(font_size));
+                primary_descent = primary_descent.max(metrics.descent(font_size).abs());
+            }
+        }
+        if primary_ascent > Pixels::ZERO || primary_descent > Pixels::ZERO {
+            layout.ascent = primary_ascent;
+            layout.descent = primary_descent;
         }
     }
 
