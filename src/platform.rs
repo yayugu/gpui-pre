@@ -2230,9 +2230,16 @@ impl PlatformInputHandler {
             .ok();
     }
 
+    // The platform consumes these bounds in its own logical pixels, so element bounds are
+    // scaled by the window's UI zoom on the way out (and points scaled back on the way in).
     pub fn bounds_for_range(&mut self, range_utf16: Range<usize>) -> Option<Bounds<Pixels>> {
         self.cx
-            .update(|window, cx| self.handler.bounds_for_range(range_utf16, window, cx))
+            .update(|window, cx| {
+                let zoom = window.zoom();
+                self.handler
+                    .bounds_for_range(range_utf16, window, cx)
+                    .map(|b| b.map(|v| v * zoom))
+            })
             .ok()
             .flatten()
     }
@@ -2240,8 +2247,12 @@ impl PlatformInputHandler {
     pub fn selection_bounds_for_range(&mut self, range_utf16: Range<usize>) -> Vec<Bounds<Pixels>> {
         self.cx
             .update(|window, cx| {
+                let zoom = window.zoom();
                 self.handler
                     .selection_bounds_for_range(range_utf16, window, cx)
+                    .into_iter()
+                    .map(|b| b.map(|v| v * zoom))
+                    .collect()
             })
             .unwrap_or_default()
     }
@@ -2315,7 +2326,11 @@ impl PlatformInputHandler {
     #[allow(unused)]
     pub fn character_index_for_point(&mut self, point: Point<Pixels>) -> Option<usize> {
         self.cx
-            .update(|window, cx| self.handler.character_index_for_point(point, window, cx))
+            .update(|window, cx| {
+                let inv_zoom = 1.0 / window.zoom();
+                let point = point.map(|v| v * inv_zoom);
+                self.handler.character_index_for_point(point, window, cx)
+            })
             .ok()
             .flatten()
     }
@@ -2333,7 +2348,12 @@ impl PlatformInputHandler {
     /// See [`InputHandler::element_bounds`].
     pub fn element_bounds(&mut self) -> Option<Bounds<Pixels>> {
         self.cx
-            .update(|window, cx| self.handler.element_bounds(window, cx))
+            .update(|window, cx| {
+                let zoom = window.zoom();
+                self.handler
+                    .element_bounds(window, cx)
+                    .map(|b| b.map(|v| v * zoom))
+            })
             .ok()
             .flatten()
     }
