@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use crate::{
     AtlasTextureId, AtlasTile, Background, Bounds, ContentMask, Corners, Edges, HitboxId, Hsla,
     NativeViewId, Path, PathTiles, Pixels, Point, Radians, ScaledPixels, Size, TimedTransformation,
-    bounds_tree::BoundsTree,
+    bounds_tree::BoundsTree, point,
 };
 use smallvec::SmallVec;
 use std::{
@@ -65,6 +65,8 @@ pub struct Scene {
     pub surfaces: Vec<PaintSurface>,
     pub native_views: Vec<PaintNativeView>,
     animations: Vec<SpriteAnimation>,
+    /// Composed [`PaintTransform`]s of the scopes being painted, innermost last.
+    transform_stack: Vec<PaintTransform>,
 }
 
 #[expect(missing_docs)]
@@ -84,6 +86,29 @@ impl Scene {
         self.surfaces.clear();
         self.native_views.clear();
         self.animations.clear();
+        self.transform_stack.clear();
+    }
+
+    /// The transform applied to primitives inserted now, if any.
+    pub(crate) fn current_transform(&self) -> Option<PaintTransform> {
+        self.transform_stack.last().copied()
+    }
+
+    /// Applies `transform` (after any enclosing one) to every primitive inserted until the
+    /// matching [`Self::pop_transform`].
+    pub fn push_transform(&mut self, transform: PaintTransform) {
+        let composed = match self.transform_stack.last() {
+            Some(outer) => outer.compose(transform),
+            None => transform,
+        };
+        self.transform_stack.push(composed);
+        self.paint_operations
+            .push(PaintOperation::PushTransform(transform));
+    }
+
+    pub fn pop_transform(&mut self) {
+        self.transform_stack.pop();
+        self.paint_operations.push(PaintOperation::PopTransform);
     }
 
     /// Inserts a sprite that [`Self::advance_animations`] keeps moving. The
@@ -95,6 +120,9 @@ impl Scene {
     ) {
         sprite.animation = SpriteAnimationId(self.animations.len() as u32);
         animation.base_color = sprite.color;
+        animation.outer = self
+            .current_transform()
+            .map_or_else(TransformationMatrix::unit, PaintTransform::matrix);
         if self.try_insert_primitive(sprite.into()) {
             self.animations.push(animation);
         }
@@ -123,7 +151,9 @@ impl Scene {
                 continue;
             };
             let pose = animation.transformation.at(elapsed);
-            sprite.transformation = pose.into_matrix(animation.center, animation.scale_factor);
+            sprite.transformation = animation
+                .outer
+                .compose(pose.into_matrix(animation.center, animation.scale_factor));
             sprite.color = animation.base_color.opacity(pose.alpha_factor());
         }
     }
@@ -166,7 +196,7 @@ impl Scene {
             self.primitive_bounds
                 .insert(layer.bounds, layer.max_kind, layer.max_shared_kind);
         for index in layer.primitives.into_iter().flatten() {
-            if let PaintOperation::Primitive(primitive) = &self.paint_operations[index] {
+            if let Some(primitive) = self.paint_operations[index].painted() {
                 let primitive = primitive.clone();
                 self.push_primitive(primitive, order);
             }
@@ -182,7 +212,7 @@ impl Scene {
     fn insert_layer_around_native_views(&mut self, layer: Layer) {
         let mut part = Vec::new();
         for index in layer.primitives.into_iter().flatten() {
-            let PaintOperation::Primitive(primitive) = &self.paint_operations[index] else {
+            let Some(primitive) = self.paint_operations[index].painted() else {
                 continue;
             };
             let primitive = primitive.clone();
@@ -223,6 +253,14 @@ impl Scene {
 
     /// Returns whether the primitive was kept, rather than clipped away.
     fn try_insert_primitive(&mut self, primitive: Primitive) -> bool {
+        // Painted primitives are kept untransformed alongside, so replaying them into a later
+        // frame applies the transforms active then instead of compounding the recorded ones.
+        let (primitive, untransformed) = match self.current_transform() {
+            Some(transform) if !matches!(primitive, Primitive::NativeView(_)) => {
+                (transform.apply(&primitive), Some(primitive))
+            }
+            _ => (primitive, None),
+        };
         let clipped_bounds = primitive.clipped_bounds();
         if clipped_bounds.is_empty() {
             return false;
@@ -247,8 +285,12 @@ impl Scene {
                 .insert(clipped_bounds, kind, kind.max_shared_kind());
             self.push_primitive(primitive.clone(), order);
         }
-        self.paint_operations
-            .push(PaintOperation::Primitive(primitive));
+        self.paint_operations.push(match untransformed {
+            Some(untransformed) => {
+                PaintOperation::TransformedPrimitive(Box::new((primitive, untransformed)))
+            }
+            None => PaintOperation::Primitive(primitive),
+        });
         true
     }
 
@@ -286,7 +328,10 @@ impl Scene {
     pub fn replay(&mut self, range: Range<usize>, prev_scene: &Scene) {
         for operation in &prev_scene.paint_operations[range] {
             match operation {
-                PaintOperation::Primitive(primitive) => {
+                PaintOperation::Primitive(_) | PaintOperation::TransformedPrimitive(_) => {
+                    let Some(primitive) = operation.untransformed() else {
+                        continue;
+                    };
                     // Animation ids index the scene they were inserted into.
                     if let Primitive::MonochromeSprite(sprite) = primitive
                         && let Some(animation) =
@@ -299,6 +344,8 @@ impl Scene {
                 }
                 PaintOperation::StartLayer => self.push_layer(),
                 PaintOperation::EndLayer => self.pop_layer(),
+                PaintOperation::PushTransform(transform) => self.push_transform(*transform),
+                PaintOperation::PopTransform => self.pop_transform(),
             }
         }
     }
@@ -484,8 +531,32 @@ impl PrimitiveKind {
 
 pub(crate) enum PaintOperation {
     Primitive(Primitive),
+    /// A primitive painted under a [`PaintTransform`]: `(painted, untransformed)`.
+    TransformedPrimitive(Box<(Primitive, Primitive)>),
     StartLayer,
     EndLayer,
+    PushTransform(PaintTransform),
+    PopTransform,
+}
+
+impl PaintOperation {
+    /// The primitive as drawn, if this operation painted one.
+    fn painted(&self) -> Option<&Primitive> {
+        match self {
+            PaintOperation::Primitive(primitive) => Some(primitive),
+            PaintOperation::TransformedPrimitive(primitives) => Some(&primitives.0),
+            _ => None,
+        }
+    }
+
+    /// The primitive as painted before any [`PaintTransform`], if this operation painted one.
+    fn untransformed(&self) -> Option<&Primitive> {
+        match self {
+            PaintOperation::Primitive(primitive) => Some(primitive),
+            PaintOperation::TransformedPrimitive(primitives) => Some(&primitives.1),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -1054,6 +1125,129 @@ impl TransformationMatrix {
     }
 }
 
+/// A uniform scale plus translation in device pixels, applied to everything painted inside
+/// [`Window::with_paint_scale`](crate::Window::with_paint_scale): `p' = p * scale + translation`.
+///
+/// It only changes where primitives are drawn (layout and hit testing are unaffected), the way
+/// a compositor scales a layer. Rasterized glyphs and images are resampled, so it suits
+/// transitions rather than resting states.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PaintTransform {
+    /// The uniform scale factor.
+    pub scale: f32,
+    /// The translation applied after scaling, in device pixels.
+    pub translation: Point<ScaledPixels>,
+}
+
+impl PaintTransform {
+    /// Scales by `scale` around `origin`, in device pixels.
+    pub fn scale_around(origin: Point<ScaledPixels>, scale: f32) -> Self {
+        Self {
+            scale,
+            translation: point(
+                ScaledPixels(origin.x.0 * (1.0 - scale)),
+                ScaledPixels(origin.y.0 * (1.0 - scale)),
+            ),
+        }
+    }
+
+    /// Applies `inner` first, then `self`.
+    pub fn compose(self, inner: PaintTransform) -> PaintTransform {
+        PaintTransform {
+            scale: self.scale * inner.scale,
+            translation: self.point(inner.translation),
+        }
+    }
+
+    /// The transform as a sprite [`TransformationMatrix`].
+    pub fn matrix(self) -> TransformationMatrix {
+        TransformationMatrix {
+            rotation_scale: [[self.scale, 0.0], [0.0, self.scale]],
+            translation: [self.translation.x.0, self.translation.y.0],
+        }
+    }
+
+    fn point(&self, p: Point<ScaledPixels>) -> Point<ScaledPixels> {
+        point(
+            ScaledPixels(p.x.0 * self.scale + self.translation.x.0),
+            ScaledPixels(p.y.0 * self.scale + self.translation.y.0),
+        )
+    }
+
+    fn length(&self, length: ScaledPixels) -> ScaledPixels {
+        ScaledPixels(length.0 * self.scale)
+    }
+
+    fn bounds(&self, bounds: Bounds<ScaledPixels>) -> Bounds<ScaledPixels> {
+        Bounds {
+            origin: self.point(bounds.origin),
+            size: bounds.size.map(|length| self.length(length)),
+        }
+    }
+
+    fn mask(&self, mask: ContentMask<ScaledPixels>) -> ContentMask<ScaledPixels> {
+        ContentMask {
+            bounds: self.bounds(mask.bounds),
+        }
+    }
+
+    fn corners(&self, corners: Corners<ScaledPixels>) -> Corners<ScaledPixels> {
+        corners.map(|length| self.length(*length))
+    }
+
+    /// `primitive` as drawn under this transform. Native views are platform surfaces and
+    /// can't be scaled, so they are returned unchanged.
+    pub(crate) fn apply(&self, primitive: &Primitive) -> Primitive {
+        match primitive {
+            Primitive::Shadow(shadow) => Primitive::Shadow(Shadow {
+                blur_radius: self.length(shadow.blur_radius),
+                bounds: self.bounds(shadow.bounds),
+                corner_radii: self.corners(shadow.corner_radii),
+                content_mask: self.mask(shadow.content_mask),
+                shape_bounds: self.bounds(shadow.shape_bounds),
+                shape_corner_radii: self.corners(shadow.shape_corner_radii),
+                ..*shadow
+            }),
+            Primitive::Quad(quad) => Primitive::Quad(Quad {
+                bounds: self.bounds(quad.bounds),
+                content_mask: self.mask(quad.content_mask),
+                corner_radii: self.corners(quad.corner_radii),
+                border_widths: quad.border_widths.map(|width| self.length(*width)),
+                ..*quad
+            }),
+            Primitive::Path(path) => Primitive::Path(path.transformed(*self)),
+            Primitive::Underline(underline) => Primitive::Underline(Underline {
+                bounds: self.bounds(underline.bounds),
+                content_mask: self.mask(underline.content_mask),
+                thickness: self.length(underline.thickness),
+                ..*underline
+            }),
+            Primitive::MonochromeSprite(sprite) => Primitive::MonochromeSprite(MonochromeSprite {
+                content_mask: self.mask(sprite.content_mask),
+                transformation: self.matrix().compose(sprite.transformation),
+                ..*sprite
+            }),
+            Primitive::SubpixelSprite(sprite) => Primitive::SubpixelSprite(SubpixelSprite {
+                content_mask: self.mask(sprite.content_mask),
+                transformation: self.matrix().compose(sprite.transformation),
+                ..*sprite
+            }),
+            Primitive::PolychromeSprite(sprite) => Primitive::PolychromeSprite(PolychromeSprite {
+                bounds: self.bounds(sprite.bounds),
+                content_mask: self.mask(sprite.content_mask),
+                corner_radii: self.corners(sprite.corner_radii),
+                ..*sprite
+            }),
+            Primitive::Surface(surface) => Primitive::Surface(PaintSurface {
+                bounds: self.bounds(surface.bounds),
+                content_mask: self.mask(surface.content_mask),
+                ..surface.clone()
+            }),
+            Primitive::NativeView(native_view) => Primitive::NativeView(*native_view),
+        }
+    }
+}
+
 impl Default for TransformationMatrix {
     fn default() -> Self {
         Self::unit()
@@ -1101,6 +1295,8 @@ pub(crate) struct SpriteAnimation {
     scale_factor: f32,
     base_color: Hsla,
     sprite_index: usize,
+    /// The [`PaintTransform`] the sprite was painted under.
+    outer: TransformationMatrix,
 }
 
 impl SpriteAnimation {
@@ -1115,6 +1311,7 @@ impl SpriteAnimation {
             scale_factor,
             base_color: Hsla::default(),
             sprite_index: usize::MAX,
+            outer: TransformationMatrix::unit(),
         }
     }
 }
@@ -1254,6 +1451,15 @@ pub struct PaintedPath {
     bounds: Bounds<ScaledPixels>,
     tiles: Rc<PathTiles>,
     paint: PathPaint,
+    /// What the tiles were binned from, to bin them again under a [`PaintTransform`].
+    source: PathSource,
+}
+
+#[derive(Clone, Debug)]
+struct PathSource {
+    path: Path,
+    scale_factor: f32,
+    content_mask: ContentMask<Pixels>,
 }
 
 #[expect(missing_docs)]
@@ -1265,6 +1471,11 @@ impl PaintedPath {
         content_mask: ContentMask<Pixels>,
         color: Background,
     ) -> Self {
+        let source = PathSource {
+            path: path.clone(),
+            scale_factor,
+            content_mask: content_mask.clone(),
+        };
         let content_mask = content_mask.scale(scale_factor);
         let mut tiles = path.bin(scale_factor);
         tiles.retain_visible(content_mask.bounds);
@@ -1280,7 +1491,46 @@ impl PaintedPath {
             bounds: tiles.painted_bounds(),
             tiles: Rc::new(tiles),
             paint,
+            source,
         }
+    }
+
+    /// The path binned again under `transform`, from its logical-pixel curves.
+    fn transformed(&self, transform: PaintTransform) -> Self {
+        let PathSource {
+            path,
+            scale_factor,
+            content_mask,
+        } = &self.source;
+        let scale_factor = *scale_factor;
+        // `transform` maps device pixels; in logical pixels its translation is divided down.
+        let translation = point(
+            transform.translation.x.0 / scale_factor,
+            transform.translation.y.0 / scale_factor,
+        );
+        let logical = |p: Point<Pixels>| {
+            point(
+                Pixels(p.x.0 * transform.scale + translation.x),
+                Pixels(p.y.0 * transform.scale + translation.y),
+            )
+        };
+        let content_mask = ContentMask {
+            bounds: Bounds {
+                origin: logical(content_mask.bounds.origin),
+                size: content_mask
+                    .bounds
+                    .size
+                    .map(|length| Pixels(length.0 * transform.scale)),
+            },
+        };
+        let mut painted = Self::new(
+            path.transformed(transform.scale, translation),
+            scale_factor,
+            content_mask,
+            self.paint.color,
+        );
+        painted.order = self.order;
+        painted
     }
 
     pub fn tile_count(&self) -> usize {
