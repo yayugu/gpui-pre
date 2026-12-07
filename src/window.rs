@@ -5024,6 +5024,30 @@ impl Window {
         result
     }
 
+    /// Scales everything `f` paints by `scale` around `origin` (window coordinates), like a
+    /// compositor scaling a layer: layout, hit testing and enclosing clips are unaffected, and
+    /// glyphs and images are resampled. Nested calls compose. Meant for short transitions, such
+    /// as zooming a screen in or out.
+    ///
+    /// This method should only be called as part of the paint phase of element drawing.
+    pub fn with_paint_scale<R>(
+        &mut self,
+        origin: Point<Pixels>,
+        scale: f32,
+        f: impl FnOnce(&mut Self) -> R,
+    ) -> R {
+        self.invalidator.debug_assert_paint();
+        if scale == 1.0 || !scale.is_finite() || scale <= 0.0 {
+            return f(self);
+        }
+        let transform =
+            crate::PaintTransform::scale_around(origin.scale(self.scale_factor()), scale);
+        self.next_frame.scene.push_transform(transform);
+        let result = f(self);
+        self.next_frame.scene.pop_transform();
+        result
+    }
+
     /// Paint the drop (non-inset) shadows from `shadows` into the scene at the current
     /// z-index. Inset shadows are skipped; paint those with [`Self::paint_inset_shadows`]
     /// after the element's background so they layer on top of the fill.

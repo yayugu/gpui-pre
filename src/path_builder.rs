@@ -402,6 +402,28 @@ impl Path {
         self.even_odd
     }
 
+    /// The path scaled uniformly by `scale` (> 0), then moved by `translation`, in logical pixels.
+    pub(crate) fn transformed(&self, scale: f32, translation: Point<f32>) -> Self {
+        let map = |p: Point<f32>| point(p.x * scale + translation.x, p.y * scale + translation.y);
+        let curves = self
+            .curves
+            .iter()
+            .map(|curve| PathCurve {
+                // A positive uniform scale keeps each curve monotone and its direction, so only
+                // its points and polynomial coefficients change.
+                p0: map(curve.p0),
+                p1: map(curve.p1),
+                a: point(curve.a.x * scale, curve.a.y * scale),
+                b: point(curve.b.x * scale, curve.b.y * scale),
+                ..*curve
+            })
+            .collect::<Vec<_>>();
+        Self {
+            curves: curves.into(),
+            even_odd: self.even_odd,
+        }
+    }
+
     /// Bin the curves into tiles in device pixels, for painting at the given
     /// display scale.
     pub(crate) fn bin(&self, scale: f32) -> PathTiles {
