@@ -917,6 +917,8 @@ impl LineLayoutCache {
 
             if let Some(force_width) = force_width {
                 apply_force_width_to_layout(&mut layout, force_width);
+            } else {
+                apply_cjk_latin_autospace(&text, &mut layout);
             }
 
             let key = Arc::new(CacheKey {
@@ -986,6 +988,95 @@ impl LineLayoutCache {
             .store(font_generation, Ordering::Release);
         font_generation
     }
+}
+
+// CSS Text Level 4 `text-autospace: normal` (ideograph-alpha / ideograph-numeric):
+// insert 1/8 em between adjacent CJK ideographs/kana and Latin letters or digits.
+const CJK_LATIN_AUTOSPACE_RATIO: f32 = 0.125;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AutospaceClass {
+    Ideograph,
+    LatinOrDigit,
+    Other,
+}
+
+fn autospace_class(ch: char) -> AutospaceClass {
+    if ch.is_ascii_alphanumeric()
+        || matches!(
+            ch,
+            '\u{00C0}'..='\u{00D6}' | '\u{00D8}'..='\u{00F6}' | '\u{00F8}'..='\u{024F}'
+        )
+    {
+        AutospaceClass::LatinOrDigit
+    } else if matches!(
+        ch,
+        '\u{2E80}'..='\u{2FDF}'
+            | '\u{3005}'..='\u{3007}'
+            | '\u{303B}'
+            | '\u{3041}'..='\u{3096}'
+            | '\u{309D}'..='\u{309F}'
+            | '\u{30A1}'..='\u{30FA}'
+            | '\u{30FC}'..='\u{30FF}'
+            | '\u{3105}'..='\u{312F}'
+            | '\u{31A0}'..='\u{31BF}'
+            | '\u{31F0}'..='\u{31FF}'
+            | '\u{3400}'..='\u{4DBF}'
+            | '\u{4E00}'..='\u{9FFF}'
+            | '\u{F900}'..='\u{FAFF}'
+            | '\u{20000}'..='\u{3FFFF}'
+    ) {
+        AutospaceClass::Ideograph
+    } else {
+        AutospaceClass::Other
+    }
+}
+
+fn apply_cjk_latin_autospace(text: &str, layout: &mut LineLayout) {
+    if text.is_ascii() || layout.runs.is_empty() || layout.font_size <= Pixels::ZERO {
+        return;
+    }
+    if layout.runs.iter().any(|run| {
+        matches!(
+            run.glyphs.order,
+            GlyphIndexOrder::Descending | GlyphIndexOrder::Unordered
+        )
+    }) {
+        return;
+    }
+
+    let mut boundaries = SmallVec::<[usize; 8]>::new();
+    let mut prev_class = AutospaceClass::Other;
+    for (byte_index, ch) in text.char_indices() {
+        // Keep the preceding kana class across combining voiced sound marks (NFD).
+        if matches!(ch, '\u{3099}'..='\u{309A}') {
+            continue;
+        }
+        let class = autospace_class(ch);
+        if matches!(
+            (prev_class, class),
+            (AutospaceClass::Ideograph, AutospaceClass::LatinOrDigit)
+                | (AutospaceClass::LatinOrDigit, AutospaceClass::Ideograph)
+        ) {
+            boundaries.push(byte_index);
+        }
+        prev_class = class;
+    }
+
+    if boundaries.is_empty() {
+        return;
+    }
+
+    let spacing = layout.font_size * CJK_LATIN_AUTOSPACE_RATIO;
+    for run in &mut layout.runs {
+        for glyph in &mut run.glyphs.glyphs {
+            let count = boundaries.partition_point(|&b| b <= glyph.index);
+            if count > 0 {
+                glyph.position.x += spacing * count as f32;
+            }
+        }
+    }
+    layout.width += spacing * boundaries.len() as f32;
 }
 
 // Combining marks (e.g. Thai vowel signs, Arabic diacritics) are shaped by
@@ -1422,5 +1513,105 @@ mod tests {
 
         let clamped = cache.layout_wrapped_line(text, px(14.), &runs, Some(px(50.)), Some(1));
         assert!(clamped.wrap_boundaries.is_empty());
+    }
+
+    #[test]
+    fn test_cjk_latin_autospace_inserts_eighth_em_at_boundaries() {
+        // "保管庫123件":
+        // bytes: 保(0), 管(3), 庫(6), 1(9), 2(10), 3(11), 件(12)
+        // boundaries at byte 9 (庫->1) and byte 12 (3->件)
+        let text = "保管庫123件";
+        let mut layout = make_layout(vec![
+            glyph_at(0., 0),
+            glyph_at(16., 3),
+            glyph_at(32., 6),
+            glyph_at(48., 9),
+            glyph_at(56., 10),
+            glyph_at(64., 11),
+            glyph_at(72., 12),
+        ]);
+        layout.font_size = px(16.);
+        layout.width = px(88.);
+        layout.len = text.len();
+
+        apply_cjk_latin_autospace(text, &mut layout);
+
+        // 1/8 of 16px = 2px per boundary
+        assert_eq!(
+            glyph_x_positions(&layout),
+            vec![0., 16., 32., 50., 58., 66., 76.]
+        );
+        assert_eq!(layout.width, px(92.));
+    }
+
+    #[test]
+    fn test_cjk_latin_autospace_skips_explicit_spaces_and_fullwidth_punctuation() {
+        // Explicit space or fullwidth brackets/punctuation must not receive extra spacing.
+        let text = "「KeePassZ」と 1Password";
+        let indices: Vec<usize> = text.char_indices().map(|(i, _)| i).collect();
+        let mut layout = make_layout(
+            indices
+                .iter()
+                .enumerate()
+                .map(|(i, &byte_ix)| glyph_at(i as f32 * 10., byte_ix))
+                .collect(),
+        );
+        layout.font_size = px(16.);
+        layout.width = px(indices.len() as f32 * 10.);
+        layout.len = text.len();
+
+        let original_positions = glyph_x_positions(&layout);
+        let original_width = layout.width;
+
+        apply_cjk_latin_autospace(text, &mut layout);
+
+        assert_eq!(glyph_x_positions(&layout), original_positions);
+        assert_eq!(layout.width, original_width);
+    }
+
+    #[test]
+    fn test_cjk_latin_autospace_across_multiple_runs() {
+        // Simulates separate font runs for Latin and CJK glyphs: "Dropboxで同期"
+        // bytes: D(0)..x(6), で(7), 同(10), 期(13) -> single boundary at byte 7
+        let text = "Dropboxで同期";
+        let mut layout = LineLayout {
+            font_size: px(16.),
+            width: px(100.),
+            ascent: px(12.),
+            descent: px(4.),
+            runs: vec![
+                ShapedRun {
+                    font_id: FontId(0),
+                    glyphs: ShapedGlyphs::from_vec(
+                        (0..7).map(|i| glyph_at(i as f32 * 8., i)).collect(),
+                    ),
+                },
+                ShapedRun {
+                    font_id: FontId(1),
+                    glyphs: ShapedGlyphs::from_vec(vec![
+                        glyph_at(56., 7),
+                        glyph_at(72., 10),
+                        glyph_at(88., 13),
+                    ]),
+                },
+            ],
+            len: text.len(),
+        };
+
+        apply_cjk_latin_autospace(text, &mut layout);
+
+        let latin_x: Vec<f32> = layout.runs[0]
+            .glyphs
+            .iter()
+            .map(|g| f32::from(g.position.x))
+            .collect();
+        let cjk_x: Vec<f32> = layout.runs[1]
+            .glyphs
+            .iter()
+            .map(|g| f32::from(g.position.x))
+            .collect();
+        assert_eq!(latin_x, vec![0., 8., 16., 24., 32., 40., 48.]);
+        assert_eq!(cjk_x, vec![58., 74., 90.]);
+        assert_eq!(layout.width, px(102.));
     }
 }
